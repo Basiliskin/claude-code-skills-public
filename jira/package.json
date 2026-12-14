@@ -1,0 +1,27 @@
+{
+  "name": "jira-skill",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Jira Cloud CLI for Claude Code: profiles, issues, comments, links, attachments.",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src tests",
+    "test:unit": "vitest run tests/unit",
+    "test:live": "vitest run tests/live",
+    "test": "npm run typecheck && npm run lint && npm run test:unit"
+  },
+  "dependencies": {
+    "commander": "^12.1.0",
+    "tsx": "^4.19.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "eslint": "^9.9.0",
+    "typescript": "^5.5.4",
+    "typescript-eslint": "^8.0.0",
+    "vitest": "^2.0.5"
+  }
+}

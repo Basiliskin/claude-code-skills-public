@@ -1,0 +1,812 @@
+#!/usr/bin/env bash
+# factory: tickets in, reviewed branches out. A local pipeline for coding agents.
+# Run `factory help`. State lives in .factory/ (git-ignored through .git/info/exclude).
+set -euo pipefail
+
+VERSION=0.3.0
+SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+
+if [[ -t 1 ]]; then
+  B=$'\e[1m' D=$'\e[2m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' C=$'\e[36m' N=$'\e[0m'
+else
+  B= D= R= G= Y= C= N=
+fi
+die() { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+info() { printf '%s\n' "$*"; }
+hint() { printf '%snext:%s %s\n' "$D" "$N" "$*"; }
+say() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+# The agent. think: read-only. code: may edit files, never gets a shell.
+# Redefine both in .factory/config to use another agent CLI.
+think() { claude -p --disallowedTools=Edit,Write,NotebookEdit,Bash "$1"; }
+code() { claude -p --permission-mode acceptEdits --disallowedTools=Bash "$1"; }
+
+# ---------- repository and config ----------
+
+find_repo() {
+  local common
+  common=$(git rev-parse --git-common-dir 2>/dev/null) || die "not inside a git repository"
+  common=$(cd "$common" && pwd)
+  ROOT=$(cd "$common/.." && pwd)
+  FACTORY=$ROOT/.factory
+  EXCLUDE=$common/info/exclude
+}
+
+load() {
+  find_repo
+  [[ -f $FACTORY/config ]] || die "factory is not set up in this repository. Run: factory init   (or: factory help)"
+  BASE=main TEST_CMD=true MAX_FIXES=3 REMOTE=origin WORKTREES=
+  # shellcheck source=/dev/null
+  . "$FACTORY/config"
+  WORKTREES=${WORKTREES:-$(dirname "$ROOT")/$(basename "$ROOT")-worktrees}
+}
+
+detect_tests() {
+  if [[ -f $ROOT/package.json ]]; then echo "npm test"
+  elif [[ -f $ROOT/Cargo.toml ]]; then echo "cargo test"
+  elif [[ -f $ROOT/go.mod ]]; then echo "go test ./..."
+  elif [[ -f $ROOT/pyproject.toml || -f $ROOT/pytest.ini || -f $ROOT/setup.py ]]; then echo "pytest"
+  elif [[ -f $ROOT/Makefile ]] && grep -q '^test:' "$ROOT/Makefile"; then echo "make test"
+  fi
+}
+
+# ---------- tickets ----------
+
+# ---------- isolated-repo-workspace VM ----------
+
+# Run the whole command in factory inside the VM, in the repository the workspace records.
+passthrough() {
+  local vm=$1 path tty= args=
+  shift
+  path=$(ssh "$vm@orb" "sed -n 's/^repo_path=//p' ~/.iso-workspace 2>/dev/null | tail -n 1") || die "can't reach the VM $vm (try: orb start $vm)"
+  [[ -n $path ]] || die "the VM $vm has no repository yet. Run on the Mac: /isolated-repo-workspace repo set <url>"
+  [[ -t 0 && -t 1 ]] && tty=-t # a terminal for $EDITOR and prompts, but not when details are piped in
+  (($# == 0)) || args=$(printf ' %q' "$@")
+  exec ssh $tty "$vm@orb" "cd $(printf %q "$path") && PATH=\$HOME/.local/bin:\$PATH factory$args"
+}
+
+# Inside a workspace VM, repo code (tests, merges) runs only after a current inspection verdict.
+# It goes stale when upstream commits arrive after it; factory's own merges don't count.
+need_inspection() {
+  local ws=$HOME/.iso-workspace verdict sha up ref=${1:-}
+  [[ -f $ws && $(sed -n 's/^repo_path=//p' "$ws" | tail -n 1) == "$ROOT" ]] || return 0
+  verdict=$(sed -n 's/^inspect=//p' "$ws" | tail -n 1)
+  case $verdict in
+  clean@* | accepted@*) sha=${verdict#*@} ;;
+  *) die "this repository has no inspection verdict. Run on the Mac: /isolated-repo-workspace inspect" ;;
+  esac
+  if [[ -n $ref ]]; then
+    git -C "$ROOT" merge-base --is-ancestor "$ref" "$sha" 2>/dev/null && return 0
+    die "$ref has commits the last inspection did not cover. Pull them into $BASE, run on the Mac: /isolated-repo-workspace inspect, then try again"
+  elif up=$(git -C "$ROOT" merge-base "$BASE" "$BASE@{u}" 2>/dev/null); then
+    git -C "$ROOT" merge-base --is-ancestor "$up" "$sha" 2>/dev/null && return 0
+  else
+    git -C "$ROOT" merge-base --is-ancestor "$sha" "$BASE" 2>/dev/null && return 0
+  fi
+  die "new commits arrived since the last inspection ($sha). Run on the Mac: /isolated-repo-workspace inspect"
+}
+
+tdir() { printf '%s/tickets/%s' "$FACTORY" "$1"; }
+get() { cat "$(tdir "$1")/$2" 2>/dev/null || true; }
+put() { printf '%s\n' "$3" >"$(tdir "$1")/$2"; }
+title() { head -n 1 "$(tdir "$1")/ticket.md" | sed 's/^#* *//'; }
+ids() { ls "$FACTORY/tickets" 2>/dev/null | grep -E '^[0-9]+$' | sort -n || true; }
+alive() { local pid; pid=$(get "$1" pid); [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; }
+running() { [[ $(get "$1" state) == running ]] && alive "$1"; } # a run that wrote its final state is done, even while its process exits
+init_ticket() { ID=$1 TD=$(tdir "$1") WT=$WORKTREES/$1 BR=factory/$1; }
+
+need_ticket() {
+  [[ ${1:-} =~ ^[0-9]+$ ]] || die "expected a ticket number, got '${1:-}'. See: factory list"
+  [[ -d $(tdir "$1") ]] || die "there is no ticket $1. See: factory list"
+  init_ticket "$1"
+}
+
+# A run marked running whose process is gone was stopped (killed, reboot, crash).
+state() {
+  local s
+  s=$(get "$1" state)
+  if [[ $s == running ]] && ! alive "$1"; then s=stopped; fi
+  printf '%s' "$s"
+}
+
+# Sets LABEL, COLOR and NEXT (the short next step) for ticket $1.
+describe() {
+  local id=$1 phase st note
+  phase=$(get "$id" phase) st=$(state "$id") note=$(get "$id" note)
+  PRN=$(get "$id" pr) PRN=${PRN##*/}
+  case $st in
+  running) COLOR=$C LABEL="$phase${note:+ ($note)}..." NEXT="logs $id -f" ;;
+  failed) COLOR=$R LABEL="failed: $phase" NEXT="show $id, then continue $id" ;;
+  stopped) COLOR=$Y LABEL="stopped: $phase" NEXT="continue $id" ;;
+  *)
+    case $phase in
+    new) COLOR= LABEL=new NEXT="start $id" ;;
+    approval) COLOR=$Y LABEL="plan to approve" NEXT="show $id, then approve $id" ;;
+    ready) COLOR=$G LABEL="ready to merge" NEXT="show $id, then merge $id" ;;
+    pr) COLOR=$G LABEL="PR open (#${PRN:-?})" NEXT="show $id, then fix $id or pr $id" ;;
+    pr_closed) COLOR=$Y LABEL="PR closed" NEXT="fix $id, or pr $id to reopen" ;;
+    merged) COLOR=$D LABEL=merged NEXT= ;;
+    *) COLOR= LABEL=$phase NEXT= ;;
+    esac
+    ;;
+  esac
+}
+
+next_steps() {
+  local phase st
+  phase=$(get "$ID" phase) st=$(state "$ID")
+  case $st in
+  running)
+    info "  factory logs $ID -f        watch the agent work"
+    info "  factory stop $ID           stop it (continue later with: factory continue $ID)"
+    return ;;
+  failed | stopped)
+    info "  factory continue $ID       run the $phase step again"
+    case $phase in
+    coding | testing | reviewing | merging | publishing) info "  factory fix $ID \"how\"      tell the agent what to do differently" ;;
+    esac
+    [[ $phase != testing ]] || info "  factory show $ID tests     full test output"
+    return ;;
+  esac
+  case $phase in
+  new) info "  factory start $ID          plan it (add --auto to skip your approval)" ;;
+  approval)
+    info "  factory approve $ID        accept the plan: code, test, review"
+    info "  factory reject $ID \"why\"   plan again with your feedback" ;;
+  ready)
+    info "  factory merge $ID          merge into $BASE (conflicts are resolved and tested again)"
+    info "  factory pr $ID             or push it and open a pull request against $REMOTE/$BASE"
+    info "  factory fix $ID \"what\"     send it back for another round"
+    info "  cd $WT    look at it yourself" ;;
+  pr | pr_closed)
+    info "  $(get "$ID" pr)"
+    info "  factory fix $ID \"what\"     another round; it is pushed to the pull request"
+    info "  factory pr $ID             catch up with $REMOTE/$BASE and push again" ;;
+  merged) info "  nothing: it is in $BASE. Remove the record with: factory delete $ID" ;;
+  esac
+}
+
+# ---------- background runs ----------
+
+launch() {
+  local id=$1
+  shift
+  if running "$id"; then die "ticket $id is already running. See: factory logs $id -f"; fi
+  need_inspection
+  put "$id" state running
+  put "$id" note ""
+  rm -f "$(tdir "$id")/error"
+  set -m # own process group, so stop can end the agent too
+  nohup "$SELF" _run "$id" "$@" >>"$(tdir "$id")/run.log" 2>&1 </dev/null &
+  put "$id" pid "$!"
+  set +m
+}
+
+stop_run() {
+  local pid
+  pid=$(get "$1" pid)
+  put "$1" state stopped
+  [[ -n $pid ]] || return 0
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  local i
+  for i in $(seq 1 50); do
+    if ! alive "$1"; then return 0; fi
+    sleep 0.1
+  done
+  kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+}
+
+fail() {
+  put "$ID" error "$*"
+  put "$ID" state failed
+  say "FAILED: $*"
+  return 1
+}
+
+ensure_worktree() {
+  [[ ! -d $WT ]] || return 0
+  mkdir -p "$WORKTREES"
+  if git -C "$ROOT" show-ref --verify -q "refs/heads/$BR"; then
+    git -C "$ROOT" worktree add -q "$WT" "$BR"
+  else
+    git -C "$ROOT" worktree add -q -b "$BR" "$WT" "$BASE"
+  fi
+}
+
+step_plan() {
+  local feedback=${1:-} prompt
+  put "$ID" phase planning
+  ensure_worktree
+  prompt="You are the architect. Read the code in this repository and write a short, step-by-step plan
+for the ticket below: the files to change, what to change in each, and how to check the result.
+Change nothing. Reply with the plan only.
+
+$(cat "$TD/ticket.md")"
+  if [[ -n $feedback && -f $TD/plan.md ]]; then
+    prompt+="
+
+The operator rejected your previous plan. Write a new one that answers the feedback.
+PREVIOUS PLAN:
+$(cat "$TD/plan.md")
+FEEDBACK:
+$feedback"
+  fi
+  say "planning"
+  (cd "$WT" && think "$prompt") >"$TD/plan.new" || { fail "the agent failed while planning (see: factory logs $ID)"; return 1; }
+  mv "$TD/plan.new" "$TD/plan.md"
+  if [[ $(get "$ID" auto) == 1 ]]; then
+    say "plan written, auto-approved"
+    run_build coding
+    return
+  fi
+  put "$ID" phase approval
+  put "$ID" state waiting
+  say "plan written, waiting for approval"
+}
+
+step_code() {
+  local request=${1:-} prompt
+  put "$ID" phase coding
+  ensure_worktree
+  if [[ -n $request ]]; then
+    prompt="Change the code in this repository as the operator asks below. Do not commit.
+REQUEST:
+$request"
+    if [[ -f $TD/review.md ]]; then prompt+="
+LAST REVIEW OF THIS CHANGE:
+$(cat "$TD/review.md")"; fi
+  else
+    prompt="Implement this approved plan. If part of it is already done in the working tree, finish the rest.
+Do not commit."
+  fi
+  prompt+="
+You have no shell: factory runs the tests ($TEST_CMD) after you and sends any failure back.
+PLAN:
+$(cat "$TD/plan.md")
+TICKET:
+$(cat "$TD/ticket.md")"
+  say "coding${request:+: $request}"
+  (cd "$WT" && code "$prompt") || { fail "the agent failed while coding (see: factory logs $ID)"; return 1; }
+}
+
+step_test() {
+  local fixes=0
+  put "$ID" phase testing
+  while :; do
+    say "testing: $TEST_CMD"
+    if (cd "$WT" && bash -c "$TEST_CMD") >"$TD/tests.log" 2>&1; then
+      say "tests pass"
+      break
+    fi
+    if ((fixes >= MAX_FIXES)); then
+      fail "tests still fail after $MAX_FIXES fixes (see: factory show $ID tests)"
+      return 1
+    fi
+    fixes=$((fixes + 1))
+    put "$ID" note "fix $fixes/$MAX_FIXES"
+    say "tests fail, sending back to the agent (fix $fixes/$MAX_FIXES)"
+    (cd "$WT" && code "The tests fail. Fix the code, not the tests. Do not commit.
+COMMAND: $TEST_CMD
+OUTPUT (last 150 lines):
+$(tail -n 150 "$TD/tests.log")") || { fail "the agent failed while fixing the tests"; return 1; }
+  done
+  put "$ID" note ""
+  git -C "$WT" add -A
+  if ! git -C "$WT" diff --cached --quiet; then
+    git -C "$WT" commit -q -m "$(title "$ID")" -m "factory ticket $ID"
+    say "committed on $BR"
+  fi
+  if [[ $(git -C "$WT" rev-list --count "$BASE..HEAD") == 0 ]]; then
+    fail "the agent changed nothing"
+    return 1
+  fi
+}
+
+step_review() {
+  put "$ID" phase reviewing
+  say "reviewing"
+  (cd "$WT" && git diff "$BASE...HEAD" | think "You are the reviewer. Review this diff (on stdin) for bugs, security
+issues and whether it does what the ticket asks; also against AGENTS.md or CLAUDE.md if the repository has one.
+Start with a one-line verdict, then blocking issues, then nits. Be brief.
+TICKET:
+$(cat "$TD/ticket.md")") >"$TD/review.new" || { fail "the agent failed while reviewing"; return 1; }
+  mv "$TD/review.new" "$TD/review.md"
+}
+
+run_build() {
+  local from=$1 request=${2:-} on=0 s
+  for s in coding testing reviewing; do
+    [[ $s != "$from" ]] || on=1
+    ((on)) || continue
+    case $s in
+    coding) step_code "$request" ;;
+    testing) step_test ;;
+    reviewing) step_review ;;
+    esac
+  done
+  if [[ $(get "$ID" phase) == reviewing && -n $(get "$ID" pr) && -f $TD/pr_open ]]; then
+    step_pr # a fix on an open pull request goes straight to it
+    return
+  fi
+  put "$ID" phase ready
+  put "$ID" state done
+  say "ready to merge"
+}
+
+in_merge() { git -C "$WT" rev-parse -q --verify MERGE_HEAD >/dev/null; }
+
+# Merge <ref> into the ticket branch; the agent resolves conflicts and the tests decide again.
+# <phase> is the ticket's phase meanwhile, and <cmd> the command that retries it.
+sync_with() {
+  local ref=$1 phase=$2 cmd=$3 before out files f left=
+  put "$ID" phase "$phase"
+  before=$(git -C "$WT" rev-parse HEAD)
+  if in_merge; then
+    say "finishing the merge of $ref left in progress"
+  elif ! out=$(git -C "$WT" merge --no-edit "$ref" 2>&1); then
+    if ! in_merge; then
+      say "$out"
+      fail "could not merge $ref into $BR (uncommitted changes in $WT?)"
+      return 1
+    fi
+    say "$ref conflicts with this ticket"
+  fi
+  files=$(git -C "$WT" diff --name-only --diff-filter=U)
+  if [[ -n $files ]]; then
+    say "asking the agent to resolve the conflicts in: $(printf '%s ' $files)"
+    (cd "$WT" && code "This branch is being merged with $ref and these files have conflict markers:
+$files
+Resolve every conflict so that both the ticket's change and the change from $ref keep working.
+Remove all conflict markers. Do not commit and do not run git.
+TICKET:
+$(cat "$TD/ticket.md")") || { fail "the agent failed while resolving conflicts"; return 1; }
+    while IFS= read -r f; do
+      if grep -qE '^(<<<<<<<|>>>>>>>)( |$)' "$WT/$f"; then left+="$f "; fi
+    done <<<"$files"
+    if [[ -n $left ]]; then
+      fail "conflicts are left in: $left- fix them in $WT, then: factory $cmd $ID"
+      return 1
+    fi
+  fi
+  if in_merge; then
+    git -C "$WT" add -A
+    git -C "$WT" commit -q --no-edit
+    say "merged $ref into $BR"
+  fi
+  if [[ $(git -C "$WT" rev-parse HEAD) != "$before" ]]; then
+    step_test # $ref brought changes: the tests decide again
+    put "$ID" phase "$phase"
+  fi
+}
+
+step_merge() {
+  local current
+  sync_with "$BASE" merging merge
+  current=$(git -C "$ROOT" symbolic-ref --short -q HEAD || true)
+  if [[ $current == "$BASE" ]]; then
+    git -C "$ROOT" merge -q --ff-only "$BR" ||
+      { fail "could not update $BASE in $ROOT (uncommitted changes there?). Fix that, then: factory merge $ID"; return 1; }
+  else
+    git -C "$ROOT" fetch -q . "$BR:$BASE" ||
+      { fail "could not update $BASE (it moved, or is checked out elsewhere). Try again: factory merge $ID"; return 1; }
+  fi
+  say "$BASE now has ticket $ID"
+  git -C "$ROOT" worktree remove --force "$WT"
+  git -C "$ROOT" branch -q -d "$BR" || true
+  put "$ID" phase merged
+  put "$ID" state done
+}
+
+# Bring the ticket up to date with the remote base, push its branch and open or update its pull request.
+step_pr() {
+  local draft=${1:-} url out
+  put "$ID" phase publishing
+  git -C "$ROOT" fetch -q "$REMOTE" "$BASE" || { fail "could not fetch $BASE from $REMOTE"; return 1; }
+  if ! out=$(need_inspection "$REMOTE/$BASE" 2>&1); then fail "${out#*error:* }"; return 1; fi
+  sync_with "$REMOTE/$BASE" publishing pr
+  git -C "$WT" push -q "$REMOTE" "$BR" ||
+    { fail "could not push $BR to $REMOTE (someone else pushed to it, or no write access)"; return 1; }
+  say "pushed $BR to $REMOTE"
+  url=$(cd "$WT" && gh pr view "$BR" --json url,state -q 'select(.state == "OPEN") | .url' 2>/dev/null || true)
+  if [[ -z $url ]]; then
+    url=$(cd "$WT" && pr_body | gh pr create --base "$BASE" --head "$BR" --title "$(title "$ID")" --body-file - $draft) ||
+      { fail "gh could not open the pull request"; return 1; }
+    say "opened $url"
+  else
+    say "updated $url"
+  fi
+  put "$ID" pr "$url"
+  put "$ID" phase pr
+  put "$ID" state done
+}
+
+pr_body() {
+  tail -n +2 "$TD/ticket.md" | sed '/./,$!d'
+  if [[ -f $TD/plan.md ]]; then printf '\n## Plan\n\n'; cat "$TD/plan.md"; fi
+  if [[ -f $TD/review.md ]]; then printf '\n<details><summary>Agent review</summary>\n\n'; cat "$TD/review.md"; printf '\n</details>\n'; fi
+  printf '\n_Made with factory, ticket %s._\n' "$ID"
+}
+
+# An open pull request learns its fate lazily, whenever a ticket is shown.
+refresh_pr() {
+  local id=$1 url st
+  [[ $(get "$id" phase) == pr && $(state "$id") == done ]] || return 0
+  url=$(get "$id" pr)
+  st=$(gh pr view "$url" --json state -q .state 2>/dev/null) || return 0
+  case $st in
+  MERGED)
+    init_ticket "$id"
+    if [[ -d $WT ]]; then git -C "$ROOT" worktree remove --force "$WT"; fi
+    git -C "$ROOT" branch -q -D "$BR" 2>/dev/null || true
+    put "$id" phase merged ;;
+  CLOSED) put "$id" phase pr_closed ;;
+  esac
+}
+
+# ---------- commands ----------
+
+cmd_init() {
+  find_repo
+  if [[ -f $FACTORY/config ]]; then
+    info "Already set up. Settings in $FACTORY/config:"
+    sed 's/^/  /' "$FACTORY/config"
+    return
+  fi
+  local base tests
+  base=$(git -C "$ROOT" symbolic-ref --short -q HEAD || echo main)
+  tests=$(detect_tests)
+  mkdir -p "$FACTORY/tickets"
+  {
+    echo "# factory settings for this repository (a bash file)."
+    echo "BASE=$(printf %q "$base")    # tickets start from this branch and merge back into it"
+    if [[ -n $tests ]]; then
+      echo "TEST_CMD='$tests'    # must pass before a ticket is ready; runs in the ticket's worktree"
+    else
+      echo "TEST_CMD='true'    # no test command found: put yours here, e.g. 'npm test'"
+    fi
+    echo "MAX_FIXES=3    # how many times failing tests go back to the agent"
+    echo "REMOTE=origin    # where factory pr pushes and opens pull requests"
+    echo "# WORKTREES=../$(basename "$ROOT")-worktrees    # where each ticket's worktree lives"
+    echo "# To use another agent CLI, redefine think() (read-only) and code() (edits files) here."
+  } >"$FACTORY/config"
+  mkdir -p "$(dirname "$EXCLUDE")"
+  grep -qxF '/.factory/' "$EXCLUDE" 2>/dev/null || printf '/.factory/\n' >>"$EXCLUDE"
+  info "${G}Set up factory${N} in $ROOT"
+  sed 's/^/  /' "$FACTORY/config"
+  [[ -n $tests ]] || info "${Y}No test command found.${N} Without one every change passes: edit $FACTORY/config."
+  command -v claude >/dev/null || info "${Y}The claude CLI is not installed.${N} Install Claude Code, or redefine think() and code() in the config."
+  hint 'factory new "Title" ["details"]'
+}
+
+cmd_new() {
+  load
+  local title=${1:-} body=${2:-} tmp id
+  if [[ -z $title ]]; then
+    [[ -t 0 ]] || die 'usage: factory new "Title" ["details"]'
+    tmp=$(mktemp)
+    printf '# \n\nWhat should change, and how will you know it is done?\n' >"$tmp"
+    "${EDITOR:-vi}" "$tmp"
+    title=$(head -n 1 "$tmp" | sed 's/^#* *//')
+    body=$(tail -n +2 "$tmp")
+    rm -f "$tmp"
+    [[ -n $title ]] || die "the first line (the title) was empty, so no ticket was created"
+  elif [[ -z $body && ! -t 0 ]]; then
+    body=$(cat)
+  fi
+  id=$(( $(ids | tail -n 1) + 1 ))
+  mkdir -p "$(tdir "$id")"
+  printf '# %s\n\n%s\n' "$title" "$body" >"$(tdir "$id")/ticket.md"
+  put "$id" phase new
+  put "$id" state idle
+  info "Created ticket ${B}$id${N}: $title"
+  hint "factory start $id"
+}
+
+cmd_list() {
+  load
+  local id t any=0
+  printf '%sfactory%s  repo %s  base %s  tests: %s\n\n' "$B" "$N" "$(basename "$ROOT")" "$BASE" "$TEST_CMD"
+  for id in $(ids); do
+    if ((any == 0)); then printf '%s%-4s %-42s %-24s %s%s\n' "$D" ID TITLE STATUS "NEXT (factory ...)" "$N"; fi
+    any=1
+    refresh_pr "$id"
+    describe "$id"
+    t=$(title "$id")
+    if ((${#t} > 42)); then t="${t:0:39}..."; fi
+    printf '%-4s %-42s %s%-24s%s %s\n' "$id" "$t" "$COLOR" "$LABEL" "$N" "$NEXT"
+  done
+  if ((any == 0)); then
+    info "No tickets yet."
+    hint 'factory new "Title" ["details"]'
+  fi
+}
+
+cmd_show() {
+  load
+  need_ticket "${1:-}"
+  case ${2:-} in
+  plan | review | ticket) cat "$TD/$2.md" 2>/dev/null || die "ticket $ID has no $2 yet"; return ;;
+  tests) cat "$TD/tests.log" 2>/dev/null || die "ticket $ID has not been tested yet"; return ;;
+  log) cat "$TD/run.log" 2>/dev/null || die "ticket $ID has not run yet"; return ;;
+  '') ;;
+  *) die "show what? one of: plan, review, tests, log, ticket" ;;
+  esac
+  refresh_pr "$ID"
+  describe "$ID"
+  info "${B}Ticket $ID${N}  $(title "$ID")"
+  info "Status:   $COLOR$LABEL$N"
+  if [[ -d $WT ]]; then info "Branch:   $BR"; info "Worktree: $WT"; fi
+  if [[ $(state "$ID") == failed ]]; then info "Problem:  $R$(get "$ID" error)$N"; fi
+  info
+  info "${B}Ticket${N}"
+  tail -n +2 "$TD/ticket.md" | sed '/./,$!d'
+  if [[ -f $TD/plan.md ]]; then info; info "${B}Plan${N}"; cat "$TD/plan.md"; fi
+  if [[ $(state "$ID") == failed && $(get "$ID" phase) == testing && -f $TD/tests.log ]]; then
+    info; info "${B}Test output${N} (last 30 lines)"; tail -n 30 "$TD/tests.log"
+  fi
+  if [[ -f $TD/review.md ]]; then info; info "${B}Review${N}"; cat "$TD/review.md"; fi
+  info
+  info "${B}Next${N}"
+  next_steps
+}
+
+cmd_edit() {
+  load
+  need_ticket "${1:-}"
+  "${EDITOR:-vi}" "$TD/ticket.md"
+}
+
+cmd_logs() {
+  load
+  need_ticket "${1:-}"
+  [[ -f $TD/run.log ]] || die "ticket $ID has not run yet"
+  if [[ ${2:-} == -f ]]; then tail -n 40 -f "$TD/run.log"; else tail -n 40 "$TD/run.log"; fi
+}
+
+cmd_start() {
+  load
+  local auto=0 list=() a i
+  for a in "$@"; do
+    case $a in
+    --auto) auto=1 ;;
+    --all) for i in $(ids); do if [[ $(get "$i" phase) == new ]]; then list+=("$i"); fi; done ;;
+    *) list+=("$a") ;;
+    esac
+  done
+  ((${#list[@]} > 0)) || die "usage: factory start <id>... [--auto]   (--all starts every new ticket)"
+  for i in "${list[@]}"; do
+    need_ticket "$i"
+    [[ $(get "$i" phase) == new ]] || die "ticket $i was already started. To resume it: factory continue $i"
+    put "$i" auto "$auto"
+    launch "$i" plan
+    if ((auto)); then info "Started ticket $i: plan, code, test and review without stopping."
+    else info "Started ticket $i: planning. The plan will wait for your approval."; fi
+  done
+  hint "factory   (to see progress)"
+}
+
+cmd_approve() {
+  load
+  need_ticket "${1:-}"
+  [[ $(get "$ID" phase) == approval ]] || { describe "$ID"; die "ticket $ID has no plan waiting (it is: $LABEL)"; }
+  launch "$ID" build coding
+  info "Approved ticket $ID: coding, testing, reviewing."
+  hint "factory logs $ID -f"
+}
+
+cmd_reject() {
+  load
+  need_ticket "${1:-}"
+  [[ -n ${2:-} ]] || die "usage: factory reject $ID \"what is wrong with the plan\""
+  [[ $(get "$ID" phase) == approval ]] || { describe "$ID"; die "ticket $ID has no plan waiting (it is: $LABEL)"; }
+  launch "$ID" plan "$2"
+  info "Rejected the plan of ticket $ID: planning again with your feedback."
+  hint "factory logs $ID -f"
+}
+
+cmd_fix() {
+  load
+  need_ticket "${1:-}"
+  [[ -n ${2:-} ]] || die "usage: factory fix $ID \"what to change\""
+  if running "$ID"; then die "ticket $ID is running. Stop it first: factory stop $ID"; fi
+  case $(get "$ID" phase) in
+  coding | testing | reviewing | ready | merging | publishing) rm -f "$TD/pr_open" ;;
+  pr) touch "$TD/pr_open" ;;
+  pr_closed) rm -f "$TD/pr_open" ;;
+  *) describe "$ID"; die "ticket $ID has no code to fix yet (it is: $LABEL)" ;;
+  esac
+  launch "$ID" build coding "$2"
+  info "Sent ticket $ID back: coding, testing, reviewing."
+  hint "factory logs $ID -f"
+}
+
+cmd_continue() {
+  load
+  need_ticket "${1:-}"
+  if running "$ID"; then die "ticket $ID is already running. See: factory logs $ID -f"; fi
+  local phase
+  phase=$(get "$ID" phase)
+  case $(state "$ID") in
+  failed | stopped) ;;
+  *) describe "$ID"; die "ticket $ID has nothing to continue (it is: $LABEL). See: factory show $ID" ;;
+  esac
+  case $phase in
+  planning) launch "$ID" plan ;;
+  coding | testing | reviewing) launch "$ID" build "$phase" ;;
+  merging) cmd_merge "$ID"; return ;;
+  publishing) cmd_pr "$ID"; return ;;
+  *) die "ticket $ID cannot continue from $phase. See: factory show $ID" ;;
+  esac
+  info "Continuing ticket $ID from $phase."
+  hint "factory logs $ID -f"
+}
+
+cmd_stop() {
+  load
+  need_ticket "${1:-}"
+  if ! running "$ID"; then info "Ticket $ID is not running."; return; fi
+  stop_run "$ID"
+  info "Stopped ticket $ID while $(get "$ID" phase)."
+  hint "factory continue $ID"
+}
+
+cmd_merge() {
+  load
+  need_ticket "${1:-}"
+  if running "$ID"; then die "ticket $ID is running. Wait for it (factory logs $ID -f) or stop it (factory stop $ID)."; fi
+  case $(get "$ID" phase) in
+  ready | merging) ;;
+  *) describe "$ID"; die "ticket $ID is not ready to merge (it is: $LABEL)" ;;
+  esac
+  [[ -d $WT ]] || die "the worktree $WT is missing"
+  need_inspection
+  put "$ID" state running
+  put "$ID" pid $$
+  rm -f "$TD/error"
+  local rc
+  set +e
+  (set -e; step_merge) 2>&1 | tee -a "$TD/run.log"
+  rc=${PIPESTATUS[0]}
+  set -e
+  if ((rc == 0)); then
+    info "${G}Merged${N} ticket $ID into $BASE."
+    return
+  fi
+  if [[ $(get "$ID" state) == running ]]; then fail "merge stopped unexpectedly (see: factory logs $ID)" >/dev/null || true; fi
+  info "${R}Not merged:${N} $(get "$ID" error)"
+  hint "factory show $ID"
+  exit 1
+}
+
+cmd_pr() {
+  load
+  need_ticket "${1:-}"
+  local draft=
+  [[ ${2:-} != --draft ]] || draft=--draft
+  if running "$ID"; then die "ticket $ID is running. Wait for it (factory logs $ID -f) or stop it (factory stop $ID)."; fi
+  case $(get "$ID" phase) in
+  ready | publishing | pr | pr_closed) ;;
+  *) describe "$ID"; die "ticket $ID is not ready for a pull request (it is: $LABEL)" ;;
+  esac
+  [[ -d $WT ]] || die "the worktree $WT is missing"
+  command -v gh >/dev/null && gh auth status >/dev/null 2>&1 ||
+    die "gh is not installed or not logged in. In a workspace VM, set up PR access with: /isolated-repo-workspace repo set"
+  put "$ID" state running
+  put "$ID" pid $$
+  rm -f "$TD/error" "$TD/pr_open"
+  local rc
+  set +e
+  (set -e; step_pr "$draft") 2>&1 | tee -a "$TD/run.log"
+  rc=${PIPESTATUS[0]}
+  set -e
+  if ((rc == 0)); then
+    info "${G}Pull request${N} for ticket $ID: $(get "$ID" pr)"
+    return
+  fi
+  if [[ $(get "$ID" state) == running ]]; then fail "pr stopped unexpectedly (see: factory logs $ID)" >/dev/null || true; fi
+  info "${R}No pull request:${N} $(get "$ID" error)"
+  hint "factory show $ID"
+  exit 1
+}
+
+cmd_delete() {
+  load
+  local yes=0 id= a ok=
+  for a in "$@"; do if [[ $a == -y ]]; then yes=1; else id=$a; fi; done
+  need_ticket "$id"
+  if ((yes == 0)); then
+    read -rp "Delete ticket $ID ($(title "$ID")) with its worktree and branch $BR? Unmerged work is lost. [y/N] " ok </dev/tty || true
+    [[ $ok == y ]] || { info "Kept ticket $ID."; return; }
+  fi
+  if running "$ID"; then stop_run "$ID"; fi
+  if [[ -d $WT ]]; then git -C "$ROOT" worktree remove --force "$WT"; fi
+  git -C "$ROOT" branch -q -D "$BR" 2>/dev/null || true
+  rm -rf "${FACTORY:?}/tickets/${ID:?}"
+  info "Deleted ticket $ID."
+}
+
+cmd__run() {
+  load
+  init_ticket "$1"
+  trap 'if [[ $(get "$ID" state) == running ]]; then put "$ID" error "stopped unexpectedly (see: factory logs $ID)"; put "$ID" state failed; fi' EXIT
+  say "---- $2 ${3:-} ${4:-}"
+  case $2 in
+  plan) step_plan "${3:-}" ;;
+  build) run_build "$3" "${4:-}" ;;
+  esac
+}
+
+usage() {
+  cat <<EOF
+${B}factory${N}: tickets in, reviewed branches out. Everything stays in this git repository.
+
+${B}How a ticket moves${N}
+  new --start--> planning --> plan to approve --approve--> coding -> testing -> reviewing --> ready to merge --merge--> merged
+                                     |  reject "why": plan again                                   |  fix "what": another round
+  Each ticket works in its own git worktree on branch factory/<id>. Failing tests go back to the
+  agent up to MAX_FIXES times. Nothing reaches your base branch until you run merge (or GitHub merges a pr).
+
+${B}Start here${N}
+  factory init                         set up this repository (once)
+  factory new "Title" ["details"]      create a ticket (no arguments: opens \$EDITOR)
+  factory                              list the tickets, their status and what to do next
+
+${B}Tickets${N}
+  factory show <id> [plan|review|tests|log]
+  factory edit <id>                    change the ticket text
+  factory logs <id> [-f]               what the agent is doing
+  factory delete <id> [-y]             remove the ticket, its worktree and its branch
+
+${B}Running${N}
+  factory start <id>... [--auto]       plan it; --auto also skips your approval; --all for every new ticket
+  factory approve <id>                 accept the plan: code, test, review
+  factory reject <id> "why"            plan again with your feedback
+  factory fix <id> "what"              send the code back with instructions
+  factory stop <id>                    stop a running ticket
+  factory continue <id>                resume a stopped or failed ticket where it was
+
+${B}Finishing${N}
+  factory merge <id>                   merge into the base branch; on a conflict the agent resolves it
+                                       and the tests run again
+  factory pr <id> [--draft]            or catch up with REMOTE/BASE, push the branch and open a
+                                       GitHub pull request; run it again after new commits there
+
+Settings are in .factory/config (made by init).
+To run factory inside an isolated-repo-workspace VM from the Mac: factory --vm <vm> ... or set FACTORY_VM=<vm>.
+EOF
+}
+
+main() {
+  local vm=${FACTORY_VM:-}
+  if [[ ${1:-} == --vm ]]; then
+    vm=${2:-} && [[ -n $vm ]] || die "--vm needs a VM name"
+    shift 2
+  fi
+  if [[ -n $vm ]]; then passthrough "$vm" "$@"; fi
+  local cmd=${1:-list}
+  if (($# > 0)); then shift; fi
+  case $cmd in
+  init) cmd_init "$@" ;;
+  new | add) cmd_new "$@" ;;
+  list | ls) cmd_list ;;
+  status) if (($# > 0)); then cmd_show "$@"; else cmd_list; fi ;;
+  show) cmd_show "$@" ;;
+  edit) cmd_edit "$@" ;;
+  logs | log) cmd_logs "$@" ;;
+  start) cmd_start "$@" ;;
+  approve) cmd_approve "$@" ;;
+  reject) cmd_reject "$@" ;;
+  fix) cmd_fix "$@" ;;
+  continue | resume) cmd_continue "$@" ;;
+  stop) cmd_stop "$@" ;;
+  merge) cmd_merge "$@" ;;
+  pr) cmd_pr "$@" ;;
+  delete | rm) cmd_delete "$@" ;;
+  _run) cmd__run "$@" ;;
+  help | -h | --help) usage ;;
+  version | --version) echo "factory $VERSION" ;;
+  *) die "unknown command '$cmd'. See: factory help" ;;
+  esac
+}
+
+main "$@"; exit # on one line: bash has read it all, so updating this file can't break running tickets

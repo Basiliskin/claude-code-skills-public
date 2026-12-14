@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Entry point for the Jira skill. Usage: bin/jira <noun> <verb> [args]
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ ! -d "$HERE/node_modules" ]; then
+  echo '{"code":"SETUP","message":"dependencies not installed","hint":"run: npm install --prefix '"$HERE"'"}' >&2
+  exit 2
+fi
+exec node --import "$HERE/node_modules/tsx/dist/loader.mjs" "$HERE/src/cli.ts" "$@"

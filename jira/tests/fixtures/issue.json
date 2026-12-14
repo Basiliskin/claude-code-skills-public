@@ -1,0 +1,31 @@
+{
+  "id": "10001",
+  "key": "DEMO-1",
+  "fields": {
+    "summary": "Fix login",
+    "issuetype": { "name": "Bug" },
+    "status": { "name": "In Progress", "statusCategory": { "name": "In Progress" } },
+    "priority": { "name": "High" },
+    "assignee": { "accountId": "acc-1", "displayName": "Alice Smith", "emailAddress": "alice@example.test" },
+    "reporter": null,
+    "labels": ["auth"],
+    "created": "2026-01-01T00:00:00.000+0000",
+    "updated": "2026-01-02T00:00:00.000+0000",
+    "description": {
+      "type": "doc", "version": 1,
+      "content": [
+        { "type": "paragraph", "content": [{ "type": "text", "text": "Steps:" }] },
+        { "type": "bulletList", "content": [
+          { "type": "listItem", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "open page" }] }] },
+          { "type": "listItem", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "click " }, { "type": "text", "text": "login", "marks": [{ "type": "strong" }] }] }] }
+        ] }
+      ]
+    },
+    "customfield_10016": 3,
+    "customfield_10099": { "self": "x", "value": "High", "id": "1" },
+    "issuelinks": [
+      { "id": "501", "type": { "name": "Blocks", "inward": "is blocked by", "outward": "blocks" }, "inwardIssue": { "key": "DEMO-2", "fields": { "summary": "Upstream", "status": { "name": "To Do" } } } },
+      { "id": "502", "type": { "name": "Relates", "inward": "relates to", "outward": "relates to" }, "outwardIssue": { "key": "DEMO-3", "fields": { "summary": "Docs", "status": { "name": "Done" } } } }
+    ]
+  }
+}
